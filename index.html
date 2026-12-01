@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#05070d">
+<meta name="apple-mobile-web-app-title" content="Computer">
+<title>Computer</title>
+<style>
+:root{--bg:#05070d;--ink:#e8f0ff;--dim:#7f8aa3;--accent:#3ad1ff;--hot:#ffb02e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}
+body{display:flex;flex-direction:column;align-items:center;padding:calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 20px);gap:18px;overflow-x:hidden}
+h1{margin:0;font-size:28px;font-weight:800;letter-spacing:.02em}
+#status{color:var(--dim);min-height:24px;text-align:center}
+#orbWrap{position:relative;width:min(70vw,300px);aspect-ratio:1;display:grid;place-items:center;margin:10px 0}
+#orb{width:100%;height:100%;border-radius:50%;border:0;cursor:pointer;
+  background:radial-gradient(circle at 35% 30%,#2a3550,#0d1220 70%);
+  box-shadow:0 0 0 2px #1c2640 inset,0 20px 60px #0008;color:var(--ink);font-size:18px;font-weight:700;
+  transition:transform .25s,box-shadow .25s,background .25s}
+body.on #orb{background:radial-gradient(circle at 35% 30%,#1d6f8f,#08202c 70%);box-shadow:0 0 0 2px #3ad1ff55 inset,0 0 50px #3ad1ff33}
+body.on #orb{animation:breathe 3s ease-in-out infinite}
+body.awake #orb{background:radial-gradient(circle at 35% 30%,#ffd27a,#b8560c 70%);box-shadow:0 0 0 3px #ffb02e inset,0 0 90px #ffb02eaa;transform:scale(1.08);animation:none}
+.ring{position:absolute;inset:0;border-radius:50%;border:2px solid var(--hot);opacity:0;pointer-events:none}
+body.awake .ring{animation:ripple 1.2s ease-out infinite}
+body.awake .ring.r2{animation-delay:.4s}
+@keyframes breathe{50%{transform:scale(1.03)}}
+@keyframes ripple{from{transform:scale(1);opacity:.8}to{transform:scale(1.5);opacity:0}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+#heard{width:100%;max-width:520px;min-height:48px;padding:12px 14px;border-radius:12px;background:#0d1322;color:var(--dim);font-size:15px}
+#cmd{font-size:22px;font-weight:700;text-align:center;min-height:32px;color:var(--hot)}
+details{width:100%;max-width:520px;background:#0d1322;border-radius:12px;padding:12px 14px}
+summary{cursor:pointer;font-weight:600}
+label{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0}
+input[type=text],select{font-size:16px;padding:8px 10px;border-radius:8px;border:1px solid #2a3550;background:#05070d;color:var(--ink);width:55%}
+input[type=checkbox]{width:24px;height:24px}
+#log{list-style:none;margin:0;padding:0;width:100%;max-width:520px}
+#log li{padding:8px 0;border-bottom:1px solid #1a2236;display:flex;gap:10px}
+#log time{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
+#err{color:#ff7a7a;text-align:center;max-width:520px}
+</style>
+</head>
+<body>
+<h1>Computer</h1>
+<div id="status">Tippe auf den Kreis, um zu starten</div>
+<div id="orbWrap">
+  <div class="ring"></div><div class="ring r2"></div>
+  <button id="orb" aria-label="Zuhören starten oder stoppen">Start</button>
+</div>
+<div id="cmd"></div>
+<div id="heard">Noch nichts gehört.</div>
+<div id="err"></div>
+
+<details>
+  <summary>Einstellungen</summary>
+  <label>Aktivierungswort <input id="wake" type="text" value="Computer" autocomplete="off"></label>
+  <label>Sprache
+    <select id="lang"><option value="de-DE">Deutsch</option><option value="en-US">English</option></select>
+  </label>
+  <label>Piepton <input id="optBeep" type="checkbox" checked></label>
+  <label>Antwortet mit Stimme <input id="optVoice" type="checkbox" checked></label>
+  <label>Bildschirm anlassen <input id="optWake" type="checkbox" checked></label>
+</details>
+
+<ul id="log"></ul>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const body = document.body;
+let rec = null, running = false, mode = 'idle', silenceT = null, maxT = null, cmdText = '', paused = false, audio = null, lock = null;
+
+// Einstellungen merken
+const store = {get(k,d){try{const v=localStorage.getItem('pc_'+k);return v===null?d:JSON.parse(v)}catch{return d}},set(k,v){try{localStorage.setItem('pc_'+k,JSON.stringify(v))}catch{}}};
+$('wake').value = store.get('wake','Computer');
+$('lang').value = store.get('lang','de-DE');
+$('optBeep').checked = store.get('beep',true);
+$('optVoice').checked = store.get('voice',true);
+$('optWake').checked = store.get('wakelock',true);
+for (const [id,k,p] of [['wake','wake','value'],['lang','lang','value'],['optBeep','beep','checked'],['optVoice','voice','checked'],['optWake','wakelock','checked']])
+  $(id).addEventListener('change', () => { store.set(k, $(id)[p]); if (running && (k==='lang')) restart(); if (k==='wakelock') keepAwake(); });
+
+const norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9 ]/g,' ');
+function wakeVariants(){
+  const w = norm($('wake').value.trim() || 'computer');
+  const v = [w];
+  if (w === 'computer') v.push('komputer','kompjuter','computa','compute her','computers');
+  return v;
+}
+function findWake(text){
+  const t = norm(text); let best = -1, len = 0;
+  for (const v of wakeVariants()) { const i = t.lastIndexOf(v); if (i > best) { best = i; len = v.length; } }
+  return best < 0 ? null : t.slice(best + len).trim();
+}
+
+function setStatus(s){ $('status').textContent = s; }
+
+function beep(){
+  if (!$('optBeep').checked) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audio.currentTime;
+    for (const [f,d] of [[880,0],[1320,.09]]) {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = f; o.connect(g); g.connect(audio.destination);
+      g.gain.setValueAtTime(0, t+d); g.gain.linearRampToValueAtTime(.25, t+d+.01); g.gain.exponentialRampToValueAtTime(.001, t+d+.15);
+      o.start(t+d); o.stop(t+d+.16);
+    }
+  } catch {}
+}
+
+function say(text, done){
+  if (!$('optVoice').checked || !window.speechSynthesis) { done && done(); return; }
+  paused = true; try { rec && rec.abort(); } catch {}
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = $('lang').value;
+  u.onend = u.onerror = () => { paused = false; done && done(); if (running) startRec(); };
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+
+function wakeUp(rest){
+  mode = 'awake'; cmdText = rest || '';
+  body.classList.add('awake');
+  $('cmd').textContent = cmdText || 'Ja?';
+  setStatus('Ich höre zu …');
+  beep();
+  if (navigator.vibrate) navigator.vibrate(60);
+  clearTimeout(maxT); maxT = setTimeout(finish, 8000);
+  armSilence();
+}
+function armSilence(){ clearTimeout(silenceT); silenceT = setTimeout(finish, cmdText ? 1800 : 4500); }
+
+function finish(){
+  clearTimeout(silenceT); clearTimeout(maxT);
+  if (mode !== 'awake') return;
+  mode = 'idle';
+  body.classList.remove('awake');
+  const c = cmdText.trim();
+  addLog(c || '(nur aufgeweckt)');
+  $('cmd').textContent = c ? '„' + c + '“' : '';
+  setStatus('Sag „' + $('wake').value.trim() + '“');
+  // Sitzung neu starten, damit das alte Wort nicht nochmal auslöst
+  if (c) say($('lang').value.startsWith('de') ? 'Verstanden.' : 'Got it.');
+  else { try { rec && rec.abort(); } catch {} }
+}
+
+function addLog(text){
+  const li = document.createElement('li');
+  const tm = document.createElement('time');
+  tm.textContent = new Date().toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const sp = document.createElement('span'); sp.textContent = text;
+  li.append(tm, sp); $('log').prepend(li);
+  while ($('log').children.length > 20) $('log').lastChild.remove();
+}
+
+function startRec(){
+  if (!running || paused) return;
+  rec = new SR();
+  rec.lang = $('lang').value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = e => {
+    let full = '';
+    for (let i = 0; i < e.results.length; i++) full += e.results[i][0].transcript + ' ';
+    $('heard').textContent = full.trim() || '…';
+    $('heard').style.color = 'var(--ink)';
+    const rest = findWake(full);
+    if (mode === 'idle' && rest !== null) wakeUp(rest);
+    else if (mode === 'awake' && rest !== null) { if (rest !== cmdText) { cmdText = rest; $('cmd').textContent = rest || 'Ja?'; armSilence(); } }
+  };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      $('err').textContent = 'Kein Mikrofon-Zugriff. Erlaube das Mikrofon für diese Seite (aA-Symbol in der Adressleiste → Website-Einstellungen) und prüfe, dass Siri/Diktieren in den iPhone-Einstellungen an ist.';
+      stop();
+    }
+  };
+  rec.onend = () => { if (running && !paused) setTimeout(startRec, 200); };
+  try { rec.start(); } catch { setTimeout(startRec, 500); }
+}
+function restart(){ try { rec && rec.abort(); } catch {} }
+
+async function keepAwake(){
+  try {
+    if (running && $('optWake').checked && 'wakeLock' in navigator) lock = await navigator.wakeLock.request('screen');
+    else if (lock) { await lock.release(); lock = null; }
+  } catch {}
+}
+
+function start(){
+  if (!SR) { $('err').textContent = 'Dieser Browser kann keine Spracherkennung. Öffne die Seite in Safari (iOS 14.5 oder neuer).'; return; }
+  $('err').textContent = '';
+  running = true; paused = false; mode = 'idle';
+  body.classList.add('on'); $('orb').textContent = 'Stopp';
+  setStatus('Sag „' + $('wake').value.trim() + '“');
+  beep(); // schaltet Audio frei (braucht einen Tipp)
+  if (window.speechSynthesis) { const u = new SpeechSynthesisUtterance(''); speechSynthesis.speak(u); }
+  keepAwake();
+  startRec();
+}
+function stop(){
+  running = false; mode = 'idle'; clearTimeout(silenceT); clearTimeout(maxT);
+  try { rec && rec.abort(); } catch {}
+  body.classList.remove('on','awake'); $('orb').textContent = 'Start';
+  setStatus('Pausiert – tippe zum Starten');
+  keepAwake();
+}
+
+$('orb').addEventListener('click', () => running ? stop() : start());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { try { rec && rec.abort(); } catch {} }
+  else if (running) { keepAwake(); startRec(); }
+});
+if (!SR) $('err').textContent = 'Spracherkennung fehlt – bitte in Safari auf dem iPhone öffnen.';
+}
+</script>
+</body>
+</html>
