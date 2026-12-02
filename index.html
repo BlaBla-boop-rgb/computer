@@ -38,6 +38,10 @@ input[type=checkbox]{width:24px;height:24px}
 #log li{padding:8px 0;border-bottom:1px solid #1a2236;display:flex;gap:10px}
 #log time{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
 #err{color:#ff7a7a;text-align:center;max-width:520px}
+#confirm{position:fixed;left:16px;right:16px;bottom:calc(env(safe-area-inset-bottom) + 16px);max-width:520px;margin:auto;background:#0f3d24;border:2px solid #25d366;border-radius:16px;padding:16px;box-shadow:0 10px 40px #000a;text-align:center}
+#cfText{font-size:17px;margin-bottom:6px}#cfText b{color:#7dffb0}
+#cfCount{color:#b9e8cc;margin-bottom:12px}
+#cfCancel{width:100%;min-height:48px;border:0;border-radius:12px;background:#ff5a5a;color:#fff;font-size:17px;font-weight:700}
 </style>
 </head>
 <body>
@@ -60,7 +64,18 @@ input[type=checkbox]{width:24px;height:24px}
   <label>Piepton <input id="optBeep" type="checkbox" checked></label>
   <label>Antwortet mit Stimme <input id="optVoice" type="checkbox" checked></label>
   <label>Bildschirm anlassen <input id="optWake" type="checkbox" checked></label>
+  <label>WhatsApp senden über
+    <select id="waMode"><option value="shortcut">Kurzbefehl (sendet selbst)</option><option value="open">WhatsApp öffnen (du tippst Senden)</option></select>
+  </label>
+  <label>Name des Kurzbefehls <input id="scName" type="text" value="Computer WhatsApp" autocomplete="off"></label>
+  <label>Sekunden zum Abbrechen <input id="delay" type="text" inputmode="numeric" value="3" autocomplete="off"></label>
 </details>
+
+<div id="confirm" hidden>
+  <div id="cfText"></div>
+  <div id="cfCount"></div>
+  <button id="cfCancel">Abbrechen</button>
+</div>
 
 <ul id="log"></ul>
 
@@ -78,7 +93,10 @@ $('lang').value = store.get('lang','de-DE');
 $('optBeep').checked = store.get('beep',true);
 $('optVoice').checked = store.get('voice',true);
 $('optWake').checked = store.get('wakelock',true);
-for (const [id,k,p] of [['wake','wake','value'],['lang','lang','value'],['optBeep','beep','checked'],['optVoice','voice','checked'],['optWake','wakelock','checked']])
+$('waMode').value = store.get('wamode','shortcut');
+$('scName').value = store.get('scname','Computer WhatsApp');
+$('delay').value = store.get('delay','3');
+for (const [id,k,p] of [['wake','wake','value'],['lang','lang','value'],['optBeep','beep','checked'],['optVoice','voice','checked'],['optWake','wakelock','checked'],['waMode','wamode','value'],['scName','scname','value'],['delay','delay','value']])
   $(id).addEventListener('change', () => { store.set(k, $(id)[p]); if (running && (k==='lang')) restart(); if (k==='wakelock') keepAwake(); });
 
 const norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9 ]/g,' ');
@@ -141,9 +159,77 @@ function finish(){
   $('cmd').textContent = c ? '„' + c + '“' : '';
   setStatus('Sag „' + $('wake').value.trim() + '“');
   // Sitzung neu starten, damit das alte Wort nicht nochmal auslöst
-  if (c) say($('lang').value.startsWith('de') ? 'Verstanden.' : 'Got it.');
+  const wa = c && parseWhatsApp(c);
+  if (wa) { try { rec && rec.abort(); } catch {} askSend(wa); }
+  else if (c) { setStatus('Befehl nicht erkannt'); say($('lang').value.startsWith('de') ? 'Das kann ich noch nicht.' : "I can't do that yet."); }
   else { try { rec && rec.abort(); } catch {} }
 }
+
+// ---------- WhatsApp ----------
+const VERB = '(?:antworte|antwort|antworten|schreib|schreibe|schreiben|schick|schicke|sende|send|reply to|text|message)';
+const APP = 'whats ?app';
+const PREP = '(?:auf|über|ueber|per|bei|in|via|on)';
+function clean(s){ return s.replace(/^[\s,.:;!?]+|[\s,.:;!?]+$/g,'').replace(/^(?:an|dem|der|die|to)\s+/i,'').trim(); }
+function parseWhatsApp(text){
+  const t = text.replace(/\s+/g,' ').trim();
+  const pats = [
+    // antworte Benjamin Sachse auf WhatsApp mit Bin gerade beschäftigt
+    new RegExp('^'+VERB+'\\s+(.+?)\\s+'+PREP+'\\s+'+APP+'[\\s,:]+(?:mit|dass|with|that|:)?\\s*(.+)$','i'),
+    // antworte Benjamin Sachse mit Bin gerade beschäftigt auf WhatsApp
+    new RegExp('^'+VERB+'\\s+(.+?)\\s+(?:mit|with)\\s+(.+?)\\s+'+PREP+'\\s+'+APP+'$','i'),
+    // auf WhatsApp antworte Benjamin mit ...
+    new RegExp('^'+PREP+'\\s+'+APP+'\\s+'+VERB+'\\s+(.+?)\\s+(?:mit|with|dass|that)\\s+(.+)$','i')
+  ];
+  for (const p of pats) {
+    const m = t.match(p);
+    if (m) {
+      const name = clean(m[1]); let msg = clean(m[2]);
+      if (!name || !msg) continue;
+      msg = msg.charAt(0).toUpperCase() + msg.slice(1);
+      return { name, msg };
+    }
+  }
+  return null;
+}
+
+let cfTimer = null, cfJob = null;
+function askSend(job){
+  cfJob = job;
+  let n = Math.max(0, Math.min(15, parseInt($('delay').value,10) || 0));
+  const tx = $('cfText'); tx.textContent = '';
+  const b1 = document.createElement('b'); b1.textContent = job.name;
+  tx.append('WhatsApp an ', b1, ': „' + job.msg + '“');
+  $('confirm').hidden = false;
+  mode = 'confirm';
+  setStatus('Sag „Stopp“ oder tippe Abbrechen');
+  const tick = () => {
+    if (n <= 0) { sendNow(); return; }
+    $('cfCount').textContent = 'Wird in ' + n + ' s gesendet …';
+    n--; cfTimer = setTimeout(tick, 1000);
+  };
+  tick();
+}
+function cancelSend(){
+  clearTimeout(cfTimer); cfJob = null; $('confirm').hidden = true;
+  mode = 'idle'; addLog('WhatsApp abgebrochen'); setStatus('Abgebrochen – sag „' + $('wake').value.trim() + '“');
+  try { rec && rec.abort(); } catch {}
+}
+function sendNow(){
+  const job = cfJob; clearTimeout(cfTimer); cfJob = null;
+  $('confirm').hidden = true; mode = 'idle';
+  if (!job) return;
+  addLog('WhatsApp → ' + job.name + ': ' + job.msg);
+  setStatus('Sende an ' + job.name + ' …');
+  let url;
+  if ($('waMode').value === 'shortcut') {
+    const input = job.name + '|' + job.msg;
+    url = 'shortcuts://run-shortcut?name=' + encodeURIComponent($('scName').value.trim() || 'Computer WhatsApp') + '&input=text&text=' + encodeURIComponent(input);
+  } else {
+    url = 'whatsapp://send?text=' + encodeURIComponent(job.msg);
+  }
+  location.href = url;
+}
+$('cfCancel').addEventListener('click', cancelSend);
 
 function addLog(text){
   const li = document.createElement('li');
@@ -165,6 +251,7 @@ function startRec(){
     for (let i = 0; i < e.results.length; i++) full += e.results[i][0].transcript + ' ';
     $('heard').textContent = full.trim() || '…';
     $('heard').style.color = 'var(--ink)';
+    if (mode === 'confirm') { if (/\b(stopp?|abbrechen|abbruch|nein|cancel)\b/i.test(norm(full))) cancelSend(); return; }
     const rest = findWake(full);
     if (mode === 'idle' && rest !== null) wakeUp(rest);
     else if (mode === 'awake' && rest !== null) { if (rest !== cmdText) { cmdText = rest; $('cmd').textContent = rest || 'Ja?'; armSilence(); } }
@@ -199,6 +286,7 @@ function start(){
   startRec();
 }
 function stop(){
+  if (mode === 'confirm') cancelSend();
   running = false; mode = 'idle'; clearTimeout(silenceT); clearTimeout(maxT);
   try { rec && rec.abort(); } catch {}
   body.classList.remove('on','awake'); $('orb').textContent = 'Start';
